@@ -92,8 +92,14 @@ func (h *loginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Path {
 	case "/login/sso", "/login/callback":
-		if h.oidc == nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
+		if h.oidc == nil {
 			http.NotFound(w, r)
+			return
+		}
+		// GET only: the callback spends the one-time code, and the start replaces the state cookie.
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
 		if r.URL.Path == "/login/sso" {

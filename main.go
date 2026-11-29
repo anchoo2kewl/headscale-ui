@@ -213,6 +213,12 @@ func main() {
 	var handler http.Handler = d
 	username, passwordFile := os.Getenv("HEADSCALE_UI_USERNAME"), os.Getenv("HEADSCALE_UI_PASSWORD_FILE")
 	issuer := os.Getenv("HEADSCALE_UI_OIDC_ISSUER")
+	for _, name := range []string{"HEADSCALE_UI_OIDC_CLIENT_ID", "HEADSCALE_UI_OIDC_CLIENT_SECRET_FILE", "HEADSCALE_UI_OIDC_ALLOWED_DOMAIN", "HEADSCALE_UI_OIDC_PICTURE_BASE"} {
+		// A partial OIDC setup must not start without sign-in.
+		if os.Getenv(name) != "" && issuer == "" {
+			log.Fatal(name + " is set but HEADSCALE_UI_OIDC_ISSUER is not")
+		}
+	}
 	if username != "" || passwordFile != "" || issuer != "" {
 		var password []byte
 		if issuer == "" {
@@ -242,10 +248,11 @@ func main() {
 				log.Fatal(err)
 			}
 			if base := os.Getenv("HEADSCALE_UI_OIDC_PICTURE_BASE"); base != "" {
-				if u, perr := url.Parse(base); perr == nil && u.Scheme == "https" && u.Host != "" {
-					login.oidc.pictureBase = base
-					d.pictureOrigin = "https://" + u.Host
+				origin, ok := pictureOrigin(base)
+				if !ok {
+					log.Fatal("HEADSCALE_UI_OIDC_PICTURE_BASE must be an https folder URL ending in /, without user, query or fragment")
 				}
+				login.oidc.pictureBase, d.pictureOrigin = base, origin
 			}
 		}
 		handler = login

@@ -30,16 +30,26 @@ type oidcLogin struct {
 	pictureBase string
 }
 
+// pictureOrigin validates HEADSCALE_UI_OIDC_PICTURE_BASE (an https folder URL
+// ending in "/", without user, query or fragment) and returns its origin for the CSP.
+func pictureOrigin(base string) (string, bool) {
+	b, err := url.Parse(base)
+	if err != nil || b.Scheme != "https" || b.Host == "" || b.User != nil || b.RawQuery != "" || b.ForceQuery || b.Fragment != "" || !strings.HasSuffix(b.Path, "/") {
+		return "", false
+	}
+	return "https://" + b.Host, true
+}
+
 // allowedPicture returns claim when it is one file directly under base, such
 // as https://hub.example.com/avatars/<name>.png, else "". Both are parsed:
 // same https host, no user info, query or fragment, and one plain path
 // segment, so look-alike hosts, @-tricks, control characters and encoded
 // "../" cannot point the picture anywhere else.
 func allowedPicture(claim, base string) string {
-	b, err := url.Parse(base)
-	if err != nil || b.Scheme != "https" || b.Host == "" || b.User != nil || !strings.HasSuffix(b.Path, "/") {
+	if _, ok := pictureOrigin(base); !ok {
 		return ""
 	}
+	b, _ := url.Parse(base)
 	for _, r := range claim {
 		if r <= ' ' || r == 0x7f {
 			return ""
@@ -70,7 +80,10 @@ func newOIDC(issuer, clientID string, secret []byte, domain, publicURL, prefix s
 	if domain == "" || strings.ContainsAny(domain, "@/ ") {
 		return nil, errors.New("OIDC requires HEADSCALE_UI_OIDC_ALLOWED_DOMAIN, for example example.com")
 	}
-	pu, _ := url.Parse(publicURL)
+	pu, err := url.Parse(publicURL)
+	if err != nil || pu.Host == "" {
+		return nil, errors.New("OIDC requires a valid PUBLIC_URL")
+	}
 	return &oidcLogin{issuer: strings.TrimRight(issuer, "/") + "/", clientID: clientID, clientSecret: string(secret),
 		domain: strings.ToLower(domain), redirect: pu.Scheme + "://" + pu.Host + prefix + "login/callback",
 		client: &http.Client{Timeout: 10 * time.Second}}, nil
@@ -91,8 +104,11 @@ func (o *oidcLogin) discover() error {
 	if err := o.getJSON(o.issuer+".well-known/openid-configuration", "", &d); err != nil {
 		return err
 	}
-	if d.AuthorizationEndpoint == "" || d.TokenEndpoint == "" || d.UserinfoEndpoint == "" {
-		return errors.New("incomplete OIDC discovery document")
+	// Every endpoint must be https: the token call sends the client secret and the userinfo call the access token.
+	for _, e := range []string{d.AuthorizationEndpoint, d.TokenEndpoint, d.UserinfoEndpoint} {
+		if u, err := url.Parse(e); err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" {
+			return errors.New("OIDC discovery returned a missing or non-https endpoint")
+		}
 	}
 	o.authURL, o.tokenURL, o.userinfoURL = d.AuthorizationEndpoint, d.TokenEndpoint, d.UserinfoEndpoint
 	return nil
@@ -150,7 +166,13 @@ func (h *loginHandler) oidcStart(w http.ResponseWriter, r *http.Request) {
 	q := url.Values{"response_type": {"code"}, "client_id": {o.clientID}, "redirect_uri": {o.redirect},
 		"scope": {"openid email profile"}, "state": {state},
 		"code_challenge": {base64.RawURLEncoding.EncodeToString(sum[:])}, "code_challenge_method": {"S256"}}
-	http.Redirect(w, r, o.authURL+"?"+q.Encode(), http.StatusSeeOther)
+	auth, _ := url.Parse(o.authURL) // checked in discover
+	extra := auth.Query()
+	for k, v := range q {
+		extra[k] = v
+	}
+	auth.RawQuery = extra.Encode()
+	http.Redirect(w, r, auth.String(), http.StatusSeeOther)
 }
 
 func (h *loginHandler) oidcCallback(w http.ResponseWriter, r *http.Request) {
@@ -172,7 +194,11 @@ func (h *loginHandler) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	form := url.Values{"grant_type": {"authorization_code"}, "code": {r.URL.Query().Get("code")},
 		"redirect_uri": {o.redirect}, "code_verifier": {verifier}}
-	req, _ := http.NewRequest(http.MethodPost, o.tokenURL, strings.NewReader(form.Encode()))
+	req, err := http.NewRequest(http.MethodPost, o.tokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		http.Error(w, "Single sign-on is unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.SetBasicAuth(url.QueryEscape(o.clientID), url.QueryEscape(o.clientSecret))
 	var tok struct {
@@ -192,7 +218,8 @@ func (h *loginHandler) oidcCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email := strings.ToLower(info.Email)
-	if !info.EmailVerified || !strings.HasSuffix(email, "@"+o.domain) {
+	local, domain, _ := strings.Cut(email, "@")
+	if !info.EmailVerified || local == "" || strings.ContainsAny(local, " \t\r\n") || domain != o.domain {
 		h.ssoPage(w, r, "This account is not allowed to open the dashboard.")
 		return
 	}
