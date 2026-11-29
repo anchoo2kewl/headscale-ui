@@ -202,20 +202,37 @@ func main() {
 	}
 	var handler http.Handler = d
 	username, passwordFile := os.Getenv("HEADSCALE_UI_USERNAME"), os.Getenv("HEADSCALE_UI_PASSWORD_FILE")
-	if username != "" || passwordFile != "" {
-		password, err := os.ReadFile(passwordFile)
-		password = bytes.TrimRight(password, "\r\n")
-		if err != nil || username == "" || strings.ContainsAny(username, ":\r\n") || len(password) < 20 || len(password) > 256 || bytes.ContainsAny(password, "\r\n") {
-			log.Fatal("Authentication requires a username and a password file containing 20–256 characters on one line")
+	issuer := os.Getenv("HEADSCALE_UI_OIDC_ISSUER")
+	if username != "" || passwordFile != "" || issuer != "" {
+		var password []byte
+		if issuer == "" {
+			var err error
+			password, err = os.ReadFile(passwordFile)
+			password = bytes.TrimRight(password, "\r\n")
+			if err != nil || username == "" || strings.ContainsAny(username, ":\r\n") || len(password) < 20 || len(password) > 256 || bytes.ContainsAny(password, "\r\n") {
+				log.Fatal("Authentication requires a username and a password file containing 20–256 characters on one line")
+			}
 		}
 		publicURL := os.Getenv("PUBLIC_URL")
 		if publicURL == "" {
 			publicURL = "http://" + listen + "/"
 		}
-		handler, err = newLogin(d, username, password, publicURL)
+		login, err := newLogin(d, username, password, publicURL)
 		if err != nil {
 			log.Fatal(err)
 		}
+		if issuer != "" {
+			secret, err := os.ReadFile(os.Getenv("HEADSCALE_UI_OIDC_CLIENT_SECRET_FILE"))
+			if err != nil {
+				log.Fatal("Cannot read OIDC client secret")
+			}
+			login.oidc, err = newOIDC(issuer, os.Getenv("HEADSCALE_UI_OIDC_CLIENT_ID"), bytes.TrimSpace(secret),
+				os.Getenv("HEADSCALE_UI_OIDC_ALLOWED_DOMAIN"), publicURL, login.prefix)
+			if err != nil {
+				log.Fatal(err)
+			}
+		}
+		handler = login
 		d.authenticated = true
 	} else {
 		host, _, _ := net.SplitHostPort(listen)

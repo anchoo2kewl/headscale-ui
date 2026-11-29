@@ -25,6 +25,7 @@ type loginHandler struct {
 	secure             bool
 	mu                 sync.Mutex
 	sessions           map[[32]byte]time.Time
+	oidc               *oidcLogin // when set, SSO replaces the password form
 }
 
 func newLogin(next http.Handler, username string, password []byte, publicURL string) (*loginHandler, error) {
@@ -74,6 +75,16 @@ func (h *loginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.URL.Path {
+	case "/login/sso", "/login/callback":
+		if h.oidc == nil || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Path == "/login/sso" {
+			h.oidcStart(w, r)
+		} else {
+			h.oidcCallback(w, r)
+		}
 	case "/login":
 		switch r.Method {
 		case http.MethodGet, http.MethodHead:
@@ -81,8 +92,16 @@ func (h *loginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Redirect(w, r, h.prefix, http.StatusSeeOther)
 				return
 			}
+			if h.oidc != nil {
+				h.ssoPage(w, r, "")
+				return
+			}
 			h.form(w, r, false)
 		case http.MethodPost:
+			if h.oidc != nil {
+				http.Error(w, "Password login is disabled; use single sign-on", http.StatusForbidden)
+				return
+			}
 			r.Body = http.MaxBytesReader(w, r.Body, 4096)
 			if err := r.ParseForm(); err != nil {
 				http.Error(w, "Invalid login form", http.StatusBadRequest)
@@ -93,31 +112,9 @@ func (h *loginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				h.form(w, r, true)
 				return
 			}
-			tokenBytes := make([]byte, 32)
-			if _, err := rand.Read(tokenBytes); err != nil {
-				http.Error(w, "Login unavailable", http.StatusServiceUnavailable)
-				return
+			if h.startSession(w, r) {
+				http.Redirect(w, r, h.prefix, http.StatusSeeOther)
 			}
-			token := base64.RawURLEncoding.EncodeToString(tokenBytes)
-			expiry := time.Now().Add(sessionLifetime)
-			h.mu.Lock()
-			for key, until := range h.sessions {
-				if !time.Now().Before(until) {
-					delete(h.sessions, key)
-				}
-			}
-			if c, err := r.Cookie(sessionCookie); err == nil {
-				delete(h.sessions, sha256.Sum256([]byte(c.Value)))
-			}
-			if len(h.sessions) >= 256 {
-				h.mu.Unlock()
-				http.Error(w, "Too many active sessions", http.StatusServiceUnavailable)
-				return
-			}
-			h.sessions[sha256.Sum256([]byte(token))] = expiry
-			h.mu.Unlock()
-			h.cookie(w, token, expiry, int(sessionLifetime.Seconds()))
-			http.Redirect(w, r, h.prefix, http.StatusSeeOther)
 		default:
 			w.Header().Set("Allow", "GET, HEAD, POST")
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -146,6 +143,35 @@ func (h *loginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.next.ServeHTTP(w, r)
 	}
+}
+
+// startSession issues a new opaque session cookie, replacing any existing one.
+func (h *loginHandler) startSession(w http.ResponseWriter, r *http.Request) bool {
+	tokenBytes := make([]byte, 32)
+	if _, err := rand.Read(tokenBytes); err != nil {
+		http.Error(w, "Login unavailable", http.StatusServiceUnavailable)
+		return false
+	}
+	token := base64.RawURLEncoding.EncodeToString(tokenBytes)
+	expiry := time.Now().Add(sessionLifetime)
+	h.mu.Lock()
+	for key, until := range h.sessions {
+		if !time.Now().Before(until) {
+			delete(h.sessions, key)
+		}
+	}
+	if c, err := r.Cookie(sessionCookie); err == nil {
+		delete(h.sessions, sha256.Sum256([]byte(c.Value)))
+	}
+	if len(h.sessions) >= 256 {
+		h.mu.Unlock()
+		http.Error(w, "Too many active sessions", http.StatusServiceUnavailable)
+		return false
+	}
+	h.sessions[sha256.Sum256([]byte(token))] = expiry
+	h.mu.Unlock()
+	h.cookie(w, token, expiry, int(sessionLifetime.Seconds()))
+	return true
 }
 
 func (h *loginHandler) form(w http.ResponseWriter, r *http.Request, failed bool) {
