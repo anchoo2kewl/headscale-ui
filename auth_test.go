@@ -81,7 +81,7 @@ func TestLoginSessionAndLogout(t *testing.T) {
 func TestSessionExpiryAndRejectedOrigins(t *testing.T) {
 	h, _ := newLogin(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }), "admin", []byte("synthetic"), "https://dashboard.example.com/")
 	token := "synthetic-session"
-	h.sessions[sha256.Sum256([]byte(token))] = time.Now().Add(-time.Second)
+	h.sessions[sha256.Sum256([]byte(token))] = session{until: time.Now().Add(-time.Second)}
 	r := httptest.NewRequest("GET", "/", nil)
 	r.AddCookie(&http.Cookie{Name: sessionCookie, Value: token})
 	w := httptest.NewRecorder()

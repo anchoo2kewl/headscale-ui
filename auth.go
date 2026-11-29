@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -24,7 +25,7 @@ type loginHandler struct {
 	origin, prefix     string
 	secure             bool
 	mu                 sync.Mutex
-	sessions           map[[32]byte]time.Time
+	sessions           map[[32]byte]session
 	oidc               *oidcLogin // when set, SSO replaces the password form
 }
 
@@ -43,23 +44,38 @@ func newLogin(next http.Handler, username string, password []byte, publicURL str
 	if prefix != "/" {
 		prefix += "/"
 	}
-	return &loginHandler{next: next, username: sha256.Sum256([]byte(username)), password: sha256.Sum256(password), origin: u.Scheme + "://" + u.Host, prefix: prefix, secure: u.Scheme == "https", sessions: make(map[[32]byte]time.Time)}, nil
+	return &loginHandler{next: next, username: sha256.Sum256([]byte(username)), password: sha256.Sum256(password), origin: u.Scheme + "://" + u.Host, prefix: prefix, secure: u.Scheme == "https", sessions: make(map[[32]byte]session)}, nil
 }
 
-func (h *loginHandler) valid(r *http.Request) bool {
+// session is one signed-in browser. Email and Picture are empty for the
+// password login.
+type session struct {
+	until          time.Time
+	email, picture string
+}
+
+type viewerKey struct{}
+
+// viewerFrom returns the signed-in person's session, if any.
+func viewerFrom(r *http.Request) (session, bool) {
+	s, ok := r.Context().Value(viewerKey{}).(session)
+	return s, ok
+}
+
+func (h *loginHandler) valid(r *http.Request) (session, bool) {
 	c, err := r.Cookie(sessionCookie)
 	if err != nil {
-		return false
+		return session{}, false
 	}
 	key := sha256.Sum256([]byte(c.Value))
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	expiry, ok := h.sessions[key]
-	if ok && time.Now().Before(expiry) {
-		return true
+	s, ok := h.sessions[key]
+	if ok && time.Now().Before(s.until) {
+		return s, true
 	}
 	delete(h.sessions, key)
-	return false
+	return session{}, false
 }
 
 func (h *loginHandler) cookie(w http.ResponseWriter, token string, expires time.Time, age int) {
@@ -88,7 +104,7 @@ func (h *loginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/login":
 		switch r.Method {
 		case http.MethodGet, http.MethodHead:
-			if h.valid(r) {
+			if _, ok := h.valid(r); ok {
 				http.Redirect(w, r, h.prefix, http.StatusSeeOther)
 				return
 			}
@@ -112,7 +128,7 @@ func (h *loginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				h.form(w, r, true)
 				return
 			}
-			if h.startSession(w, r) {
+			if h.startSession(w, r, "", "") {
 				http.Redirect(w, r, h.prefix, http.StatusSeeOther)
 			}
 		default:
@@ -133,7 +149,8 @@ func (h *loginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.cookie(w, "", time.Unix(1, 0), -1)
 		http.Redirect(w, r, h.prefix+"login", http.StatusSeeOther)
 	default:
-		if !h.valid(r) {
+		viewer, ok := h.valid(r)
+		if !ok {
 			if r.URL.Path == "/healthz" {
 				http.Error(w, "Login required", http.StatusUnauthorized)
 				return
@@ -141,12 +158,12 @@ func (h *loginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, h.prefix+"login", http.StatusSeeOther)
 			return
 		}
-		h.next.ServeHTTP(w, r)
+		h.next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), viewerKey{}, viewer)))
 	}
 }
 
 // startSession issues a new opaque session cookie, replacing any existing one.
-func (h *loginHandler) startSession(w http.ResponseWriter, r *http.Request) bool {
+func (h *loginHandler) startSession(w http.ResponseWriter, r *http.Request, email, picture string) bool {
 	tokenBytes := make([]byte, 32)
 	if _, err := rand.Read(tokenBytes); err != nil {
 		http.Error(w, "Login unavailable", http.StatusServiceUnavailable)
@@ -155,8 +172,8 @@ func (h *loginHandler) startSession(w http.ResponseWriter, r *http.Request) bool
 	token := base64.RawURLEncoding.EncodeToString(tokenBytes)
 	expiry := time.Now().Add(sessionLifetime)
 	h.mu.Lock()
-	for key, until := range h.sessions {
-		if !time.Now().Before(until) {
+	for key, s := range h.sessions {
+		if !time.Now().Before(s.until) {
 			delete(h.sessions, key)
 		}
 	}
@@ -168,7 +185,7 @@ func (h *loginHandler) startSession(w http.ResponseWriter, r *http.Request) bool
 		http.Error(w, "Too many active sessions", http.StatusServiceUnavailable)
 		return false
 	}
-	h.sessions[sha256.Sum256([]byte(token))] = expiry
+	h.sessions[sha256.Sum256([]byte(token))] = session{until: expiry, email: email, picture: picture}
 	h.mu.Unlock()
 	h.cookie(w, token, expiry, int(sessionLifetime.Seconds()))
 	return true

@@ -41,12 +41,15 @@ type page struct {
 	Updated    string
 	Monitoring string
 	Auth       bool
+	Email      string
+	Picture    string
 }
 type dashboard struct {
 	client                    *http.Client
 	endpoint, key, monitoring string
 	view                      *template.Template
 	authenticated             bool
+	pictureOrigin             string // "" allows no images
 }
 
 func newDashboard(endpoint, key string) (*dashboard, error) {
@@ -99,7 +102,11 @@ func (d *dashboard) nodes(ctx context.Context) ([]node, error) {
 func (d *dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+	csp := "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+	if d.pictureOrigin != "" {
+		csp += "; img-src " + d.pictureOrigin
+	}
+	w.Header().Set("Content-Security-Policy", csp)
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -119,6 +126,9 @@ func (d *dashboard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := page{Updated: time.Now().UTC().Format("15:04:05 UTC"), Monitoring: d.monitoring, Auth: d.authenticated}
+	if v, ok := viewerFrom(r); ok {
+		p.Email, p.Picture = v.email, v.picture
+	}
 	for _, n := range nodes {
 		name := n.GivenName
 		if name == "" {
@@ -231,6 +241,12 @@ func main() {
 			if err != nil {
 				log.Fatal(err)
 			}
+			if base := os.Getenv("HEADSCALE_UI_OIDC_PICTURE_BASE"); base != "" {
+				if u, perr := url.Parse(base); perr == nil && u.Scheme == "https" && u.Host != "" {
+					login.oidc.pictureBase = base
+					d.pictureOrigin = "https://" + u.Host
+				}
+			}
 		}
 		handler = login
 		d.authenticated = true
@@ -247,4 +263,4 @@ func main() {
 
 const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="30"><title>Headscale · Machines</title><style>
 :root{font-family:ui-sans-serif,system-ui,-apple-system,sans-serif;color:#e8edf5;background:#0c111b;color-scheme:dark}*{box-sizing:border-box}body{margin:0}main{max-width:1180px;margin:auto;padding:42px 24px}header{display:flex;justify-content:space-between;align-items:center;gap:24px;margin-bottom:36px}.brand{font-size:12px;letter-spacing:.14em;color:#8ba6c8;text-transform:uppercase}h1{font-size:34px;letter-spacing:-.04em;margin:8px 0}p{color:#9cabc0;margin:8px 0;line-height:1.6}a{color:#a7c9ff;text-decoration:none}a:hover{text-decoration:underline}.actions{display:flex;gap:12px;flex-wrap:wrap}.button{font:inherit;cursor:pointer;display:inline-block;padding:10px 15px;border:1px solid #31425d;border-radius:9px;background:#172234}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;margin-bottom:26px}.stat,.panel{border:1px solid #263247;background:#111a28;border-radius:12px}.stat{padding:20px}.stat strong{display:block;font-size:30px;line-height:1.3}.stat span{font-size:13px;color:#9cabc0}.panel{overflow:auto}table{width:100%;border-collapse:collapse;text-align:left}th{font-size:11px;color:#93a6c2;text-transform:uppercase;letter-spacing:.08em;background:#141f30}th,td{padding:18px 20px;white-space:nowrap;border-bottom:1px solid #243046}tr:last-child td{border:0}.name{font-weight:650}.sub{font-size:12px;color:#91a0b6;margin-top:5px}.status{font-size:12px;padding:5px 9px;border-radius:99px;display:inline-block}.up{color:#99ebc0;background:#143b2c}.down{color:#c1cada;background:#2c3544}code{font:13px ui-monospace,monospace;color:#c4d5ed}.notes{margin-top:24px;display:flex;justify-content:space-between;gap:24px;font-size:12px}.empty{text-align:center;padding:40px}.tag{font-size:12px;color:#a4b3c9}@media(max-width:700px){main{padding:26px 16px}header{align-items:flex-start;flex-direction:column}.stats{gap:8px}.stat{padding:14px}h1{font-size:29px}.notes{flex-direction:column;gap:4px}th,td{padding:15px}}
-</style></head><body><main><header><div><div class="brand">Headscale / Private network</div><h1>Machines</h1><p>Your workstations and infrastructure, connected through Headscale.</p></div><nav class="actions" aria-label="Dashboard links">{{if .Monitoring}}<a class="button" href="{{.Monitoring}}">Open monitoring ↗</a>{{end}}<a class="button" href="./">Refresh</a>{{if .Auth}}<form method="post" action="./logout"><button class="button" type="submit">Log out</button></form>{{end}}</nav></header><section class="stats" aria-label="Network summary"><div class="stat"><strong>{{len .Rows}}</strong><span>Enrolled devices</span></div><div class="stat"><strong>{{.Online}}</strong><span>Online now</span></div><div class="stat"><strong>Headscale</strong><span>Private team network</span></div></section><section class="panel" aria-label="Enrolled machines"><table><thead><tr><th>Machine</th><th>Status</th><th>Mesh address</th><th>Access</th><th>Last seen / key expiry</th></tr></thead><tbody>{{range .Rows}}<tr><td><div class="name">{{.Name}}</div><div class="sub">{{.Owner}}</div></td><td>{{if .Online}}<span class="status up">● Online</span>{{else}}<span class="status down">○ Offline</span>{{end}}</td><td><code>{{.IP}}</code></td><td class="tag">{{if .Tags}}{{.Tags}}{{else}}Personal device{{end}}</td><td><div class="sub">{{.Seen}}</div><div class="sub">Expires {{.Expires}}</div></td></tr>{{else}}<tr><td class="empty" colspan="5">No devices enrolled yet.</td></tr>{{end}}</tbody></table></section><footer class="notes"><p>Updated {{.Updated}} · Refreshes every 30 seconds.<br>Online means connected to Headscale; it does not certify desktop or disk health.</p><p>Use a machine’s mesh address in RustDesk or SSH.<br>This dashboard is read-only. Headscale must be connected.</p></footer></main></body></html>`
+.me{display:inline-flex;align-items:center;gap:9px;font-size:13px;color:#a3b0c5}.me img{width:30px;height:30px;border-radius:50%;object-fit:cover}</style></head><body><main><header><div><div class="brand">Headscale / Private network</div><h1>Machines</h1><p>Your workstations and infrastructure, connected through Headscale.</p></div><nav class="actions" aria-label="Dashboard links">{{if .Monitoring}}<a class="button" href="{{.Monitoring}}">Open monitoring ↗</a>{{end}}<a class="button" href="./">Refresh</a>{{if .Email}}<span class="me">{{if .Picture}}<img src="{{.Picture}}" alt="" width="30" height="30">{{end}}{{.Email}}</span>{{end}}{{if .Auth}}<form method="post" action="./logout"><button class="button" type="submit">Log out</button></form>{{end}}</nav></header><section class="stats" aria-label="Network summary"><div class="stat"><strong>{{len .Rows}}</strong><span>Enrolled devices</span></div><div class="stat"><strong>{{.Online}}</strong><span>Online now</span></div><div class="stat"><strong>Headscale</strong><span>Private team network</span></div></section><section class="panel" aria-label="Enrolled machines"><table><thead><tr><th>Machine</th><th>Status</th><th>Mesh address</th><th>Access</th><th>Last seen / key expiry</th></tr></thead><tbody>{{range .Rows}}<tr><td><div class="name">{{.Name}}</div><div class="sub">{{.Owner}}</div></td><td>{{if .Online}}<span class="status up">● Online</span>{{else}}<span class="status down">○ Offline</span>{{end}}</td><td><code>{{.IP}}</code></td><td class="tag">{{if .Tags}}{{.Tags}}{{else}}Personal device{{end}}</td><td><div class="sub">{{.Seen}}</div><div class="sub">Expires {{.Expires}}</div></td></tr>{{else}}<tr><td class="empty" colspan="5">No devices enrolled yet.</td></tr>{{end}}</tbody></table></section><footer class="notes"><p>Updated {{.Updated}} · Refreshes every 30 seconds.<br>Online means connected to Headscale; it does not certify desktop or disk health.</p><p>Use a machine’s mesh address in RustDesk or SSH.<br>This dashboard is read-only. Headscale must be connected.</p></footer></main></body></html>`

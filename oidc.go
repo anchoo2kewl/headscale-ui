@@ -26,6 +26,17 @@ type oidcLogin struct {
 	client                                           *http.Client
 	once                                             sync.Mutex
 	authURL, tokenURL, userinfoURL                   string
+	// pictureBase is the https URL prefix a picture claim must start with to be shown.
+	pictureBase string
+}
+
+// allowedPicture returns the claim when it is an https URL under base, else "".
+func allowedPicture(claim, base string) string {
+	if base == "" || !strings.HasPrefix(base, "https://") || !strings.HasPrefix(claim, base) ||
+		strings.ContainsAny(claim[len(base):], "?#\\ ") || strings.Contains(claim, "..") {
+		return ""
+	}
+	return claim
 }
 
 func newOIDC(issuer, clientID string, secret []byte, domain, publicURL, prefix string) (*oidcLogin, error) {
@@ -151,6 +162,7 @@ func (h *loginHandler) oidcCallback(w http.ResponseWriter, r *http.Request) {
 	var info struct {
 		Email         string `json:"email"`
 		EmailVerified bool   `json:"email_verified"`
+		Picture       string `json:"picture"`
 	}
 	if err := o.getJSON(o.userinfoURL, tok.AccessToken, &info); err != nil {
 		h.ssoPage(w, r, "Sign-in failed. Please try again.")
@@ -161,7 +173,7 @@ func (h *loginHandler) oidcCallback(w http.ResponseWriter, r *http.Request) {
 		h.ssoPage(w, r, "This account is not allowed to open the dashboard.")
 		return
 	}
-	if !h.startSession(w, r) {
+	if !h.startSession(w, r, email, allowedPicture(info.Picture, o.pictureBase)) {
 		return
 	}
 	// The session cookie is SameSite=Strict; continue with a same-site navigation so it is sent.
