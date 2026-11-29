@@ -145,3 +145,35 @@ func TestAllowedPictureAndDashboardHeader(t *testing.T) {
 		t.Fatalf("session with picture: %d", w.Code)
 	}
 }
+
+func TestAllowedPictureBoundaries(t *testing.T) {
+	const base = "https://hub.example.com/avatars/"
+	good := base + strings.Repeat("a", 64) + ".png"
+	for _, c := range []struct {
+		claim, base string
+		ok          bool
+	}{
+		{good, base, true},
+		{base + "jen..png", base, true}, // dots inside a name are fine
+		{"https://HUB.example.com/avatars/a.png", base, true},
+		{"https://hub.example.com.evil.example/a.png", "https://hub.example.com", false},
+		{"https://hub.example.com@evil.example/avatars/a.png", base, false},
+		{"https://user@hub.example.com/avatars/a.png", base, false},
+		{base + "a/b.png", base, false},
+		{base + "%2e%2e/secret.png", base, false},
+		{base + "..", base, false},
+		{base + ".\t./secret.png", base, false},
+		{base + "a.png\n", base, false},
+		{base, base, false},
+		{base + "a.png?x=1", base, false},
+		{base + "a.png#x", base, false},
+		{"http://hub.example.com/avatars/a.png", base, false},
+		{"https://hub.example.com/avatars-other/a.png", "https://hub.example.com/avatars", false},
+		{good, "", false},
+		{good, "http://hub.example.com/avatars/", false},
+	} {
+		if got := allowedPicture(c.claim, c.base) != ""; got != c.ok {
+			t.Errorf("allowedPicture(%q, %q) = %v, want %v", c.claim, c.base, got, c.ok)
+		}
+	}
+}

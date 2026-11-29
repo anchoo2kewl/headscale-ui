@@ -30,11 +30,34 @@ type oidcLogin struct {
 	pictureBase string
 }
 
-// allowedPicture returns the claim when it is an https URL under base, else "".
+// allowedPicture returns claim when it is one file directly under base, such
+// as https://hub.example.com/avatars/<name>.png, else "". Both are parsed:
+// same https host, no user info, query or fragment, and one plain path
+// segment, so look-alike hosts, @-tricks, control characters and encoded
+// "../" cannot point the picture anywhere else.
 func allowedPicture(claim, base string) string {
-	if base == "" || !strings.HasPrefix(base, "https://") || !strings.HasPrefix(claim, base) ||
-		strings.ContainsAny(claim[len(base):], "?#\\ ") || strings.Contains(claim, "..") {
+	b, err := url.Parse(base)
+	if err != nil || b.Scheme != "https" || b.Host == "" || b.User != nil || !strings.HasSuffix(b.Path, "/") {
 		return ""
+	}
+	for _, r := range claim {
+		if r <= ' ' || r == 0x7f {
+			return ""
+		}
+	}
+	c, err := url.Parse(claim)
+	if err != nil || c.Scheme != "https" || !strings.EqualFold(c.Host, b.Host) || c.User != nil ||
+		c.RawQuery != "" || c.ForceQuery || c.Fragment != "" || c.RawPath != "" {
+		return ""
+	}
+	name, ok := strings.CutPrefix(c.Path, b.Path)
+	if !ok || name == "" || name == "." || name == ".." {
+		return ""
+	}
+	for _, r := range name {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_') {
+			return ""
+		}
 	}
 	return claim
 }
